@@ -38,6 +38,23 @@ def generate_device_challenge(
 
     return challenge
 
+def log_auth_attempt(
+    db: Session,
+    device_id: str | None,
+    status: str,
+    reason: str | None = None,
+):
+    db.add(
+        AuthLog(
+            device_id=device_id,
+            event_type="authentication",
+            status=status,
+            reason=reason,
+        )
+    )
+    db.commit()
+
+
 @router.post(
     "/verify",
     response_model=AuthenticationResponse,
@@ -52,10 +69,26 @@ def authenticate_device(
         .first()
     )
 
-    if not device or not device.is_approved or device.is_revoked:
+    if not device:
+        log_auth_attempt(
+            db, None, "failed", "Unknown device: " + request.device_id
+        )
+        raise HTTPException(403, "Unknown device")
+
+    if not device.is_approved or device.is_revoked:
+        log_auth_attempt(
+            db, device.device_id, "failed",
+            "Device not approved or revoked",
+        )
+        raise HTTPException(403, "Device not authorized")
+
+    if not verify_challenge(db, request.device_id, request.nonce):
+        log_auth_attempt(
+            db, device.device_id, "failed",
+            "Invalid, expired or reused challenge",
+        )
         raise HTTPException(
-            status_code=403,
-            detail="Device not authorized",
+            401, "Invalid, expired or reused challenge"
         )
 
     try:
@@ -68,15 +101,12 @@ def authenticate_device(
             validate=True,
         )
     except Exception:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid signature or public key encoding",
+        log_auth_attempt(
+            db, device.device_id, "failed",
+            "Invalid Base64 encoding",
         )
-
-    if not verify_challenge(db, request.device_id, request.nonce):
         raise HTTPException(
-            status_code=401,
-            detail="Invalid, expired or reused challenge",
+            400, "Invalid signature or public key encoding"
         )
 
     valid = verify_signature(
@@ -85,21 +115,16 @@ def authenticate_device(
         public_key,
     )
 
-    log = AuthLog(
-        device_id=request.device_id,
-        event_type="authentication",
-        status="success" if valid else "failed",
-        reason=None if valid else "Invalid ML-DSA signature",
-    )
-
-    db.add(log)
-    db.commit()
-
     if not valid:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid device signature",
+        log_auth_attempt(
+            db, device.device_id, "failed",
+            "Invalid ML-DSA signature",
         )
+        raise HTTPException(401, "Invalid device signature")
+
+    log_auth_attempt(
+        db, device.device_id, "success"
+    )
 
     return AuthenticationResponse(
         authenticated=True,
