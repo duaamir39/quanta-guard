@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from sqlalchemy import text
 from app.core.database import engine
-from app.api.routes import enrollment, devices, auth_logs, authentication
+from app.api.routes import enrollment, devices, auth_logs, authentication, authorization
 
 app = FastAPI(
     title="Quanta Guard API",
@@ -54,4 +54,10 @@ app.include_router(
     authentication.router,
     prefix="/api/v1/auth",
     tags=["Device Authentication"],
+)
+
+app.include_router(
+    authorization.router,
+    prefix="/api/v1/authorization",
+    tags=["Device Authorization"],
 )

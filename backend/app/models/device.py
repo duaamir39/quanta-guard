@@ -1,3 +1,4 @@
+
 from sqlalchemy import String, DateTime, Boolean, Text
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
@@ -12,6 +13,11 @@ class Device(Base):
     device_id: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
     device_name: Mapped[str] = mapped_column(String(150), nullable=False)
     public_key: Mapped[str] = mapped_column(Text, nullable=False)
+
+    role: Mapped[str] = mapped_column(
+        String(50), default="unassigned", nullable=False
+    )
+
     is_approved: Mapped[bool] = mapped_column(Boolean, default=False)
     is_revoked: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[DateTime] = mapped_column(
