@@ -5,8 +5,9 @@ from fastapi.testclient import TestClient
 
 from app.core.database import SessionLocal, settings
 from app.main import app
-from app.models import AuthChallenge, AuthLog, Device
-from app.services.signature import generate_keypair, sign_message
+from app.models import AuthChallenge, AuthLog, AuthSession, Device
+from app.services.signature import generate_keypair
+from tests.protocol_helpers import build_verify_payload, random_ipv4, random_mac
 
 client = TestClient(app)
 ADMIN_HEADERS = {"X-Admin-Token": settings.admin_api_token}
@@ -33,6 +34,9 @@ def _create_device(role: str = "sensor", is_revoked: bool = False):
 
 def _cleanup(device_id: str) -> None:
     with SessionLocal() as db:
+        db.query(AuthSession).filter(
+            AuthSession.device_id == device_id
+        ).delete(synchronize_session=False)
         db.query(AuthLog).filter(
             AuthLog.device_id == device_id
         ).delete(synchronize_session=False)
@@ -166,18 +170,28 @@ def test_re_enroll_requires_admin_and_revoked_state_and_valid_key():
         _cleanup(device_id)
 
 
-def test_re_enroll_revoked_device_rotates_key_and_invalidates_challenges():
+def test_re_enroll_revoked_device_rotates_key_and_invalidates_challenges_and_sessions():
     device_id, old_secret = _create_device(role="sensor", is_revoked=False)
     new_pk, new_secret = generate_keypair()
     new_pk_b64 = base64.b64encode(new_pk).decode("ascii")
+    mac = random_mac()
+    ip = random_ipv4()
 
     try:
-        # Issue a challenge before revocation
+        # Authenticate once so an active session exists before revocation.
+        ch_sess = client.post(f"/api/v1/auth/challenge/{device_id}")
+        assert ch_sess.status_code == 200
+        sess_payload, _, _ = build_verify_payload(ch_sess.json(), old_secret, mac, ip)
+        assert client.post("/api/v1/auth/verify", json=sess_payload).status_code == 200
+
+        # Issue an unused challenge before revocation.
         pre_challenge = client.post(f"/api/v1/auth/challenge/{device_id}")
         assert pre_challenge.status_code == 200
-        old_nonce = pre_challenge.json()["nonce"]
+        old_ch_json = pre_challenge.json()
+        old_challenge_id = old_ch_json["challenge_id"]
+        old_payload, _, _ = build_verify_payload(old_ch_json, old_secret, mac, ip)
 
-        # Revoke the device
+        # Revoke the device (must revoke active session & scrub unused challenge).
         revoke_resp = client.post(
             f"/api/v1/devices/{device_id}/revoke",
             headers=ADMIN_HEADERS,
@@ -185,7 +199,22 @@ def test_re_enroll_revoked_device_rotates_key_and_invalidates_challenges():
         assert revoke_resp.status_code == 200
         assert revoke_resp.json()["is_revoked"] is True
 
-        # Admin re-enrolls the revoked device with a new key and role
+        # Active session is revoked so authorization returns 401.
+        assert (
+            client.post(
+                "/api/v1/authorization/check",
+                headers=ADMIN_HEADERS,
+                json={
+                    "mac_address": mac,
+                    "ip_address": ip,
+                    "network": "192.168.1.0/24",
+                    "port": 80,
+                },
+            ).status_code
+            == 401
+        )
+
+        # Admin re-enrolls the revoked device with a new key and role.
         re_enroll_resp = client.post(
             f"/api/v1/devices/{device_id}/re-enroll",
             headers=ADMIN_HEADERS,
@@ -197,64 +226,29 @@ def test_re_enroll_revoked_device_rotates_key_and_invalidates_challenges():
         assert body["is_approved"] is True
         assert body["role"] == "gateway"
 
-        # Pre-revocation challenge must be invalidated
+        # Pre-revocation challenge must be invalidated and secret scrubbed.
         with SessionLocal() as db:
             old_ch = (
                 db.query(AuthChallenge)
-                .filter_by(device_id=device_id, nonce=old_nonce)
+                .filter_by(device_id=device_id, challenge_id=old_challenge_id)
                 .first()
             )
             assert old_ch is not None
             assert old_ch.used_at is not None
+            assert old_ch.kem_secret_key_enc is None
 
-        old_sig = base64.b64encode(
-            sign_message(old_nonce.encode("utf-8"), old_secret)
-        ).decode("ascii")
-        assert (
-            client.post(
-                "/api/v1/auth/verify",
-                json={
-                    "device_id": device_id,
-                    "nonce": old_nonce,
-                    "signature": old_sig,
-                },
-            ).status_code
-            == 401
-        )
+        assert client.post("/api/v1/auth/verify", json=old_payload).status_code == 401
 
-        # Fresh challenge: old key fails (401), new key succeeds (200)
+        # Fresh challenge: old key fails (401), new key succeeds (200).
         ch_old = client.post(f"/api/v1/auth/challenge/{device_id}")
         assert ch_old.status_code == 200
-        nonce_old = ch_old.json()["nonce"]
-        sig_old = base64.b64encode(
-            sign_message(nonce_old.encode("utf-8"), old_secret)
-        ).decode("ascii")
-        assert (
-            client.post(
-                "/api/v1/auth/verify",
-                json={
-                    "device_id": device_id,
-                    "nonce": nonce_old,
-                    "signature": sig_old,
-                },
-            ).status_code
-            == 401
-        )
+        payload_old, _, _ = build_verify_payload(ch_old.json(), old_secret, mac, ip)
+        assert client.post("/api/v1/auth/verify", json=payload_old).status_code == 401
 
         ch_new = client.post(f"/api/v1/auth/challenge/{device_id}")
         assert ch_new.status_code == 200
-        nonce_new = ch_new.json()["nonce"]
-        sig_new = base64.b64encode(
-            sign_message(nonce_new.encode("utf-8"), new_secret)
-        ).decode("ascii")
-        verify_new = client.post(
-            "/api/v1/auth/verify",
-            json={
-                "device_id": device_id,
-                "nonce": nonce_new,
-                "signature": sig_new,
-            },
-        )
+        payload_new, _, _ = build_verify_payload(ch_new.json(), new_secret, mac, ip)
+        verify_new = client.post("/api/v1/auth/verify", json=payload_new)
         assert verify_new.status_code == 200
         assert verify_new.json()["authenticated"] is True
     finally:

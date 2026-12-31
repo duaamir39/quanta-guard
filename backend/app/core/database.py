@@ -7,6 +7,11 @@ class Settings(BaseSettings):
     database_url: str
     admin_api_token: str
     test_database_url: str | None = None
+    service_identity_private_key_path: str | None = None
+    service_identity_public_key_path: str | None = None
+    challenge_encryption_key: str | None = None
+    challenge_ttl_seconds: int = 60
+    session_ttl_seconds: int = 300
 
     model_config = SettingsConfigDict(
         env_file=".env",

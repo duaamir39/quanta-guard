@@ -1,6 +1,8 @@
+import base64
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -59,7 +61,28 @@ TEST_DATABASE_URL = _resolve_test_database_url()
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ.setdefault("TEST_DATABASE_URL", TEST_DATABASE_URL)
 
+# Generate ephemeral test service identity keys outside git (in a temp directory).
+_TEST_KEY_DIR = tempfile.TemporaryDirectory(prefix="qg-test-keys-")
+_TEST_PRIV_PATH = Path(_TEST_KEY_DIR.name) / "service_mldsa65.sk"
+_TEST_PUB_PATH = Path(_TEST_KEY_DIR.name) / "service_mldsa65.pk"
+
+from app.services.signature import generate_keypair as _gen_sig_keypair  # noqa: E402
+
+_pub_bytes, _priv_bytes = _gen_sig_keypair()
+_fd = os.open(_TEST_PRIV_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(_fd, "wb") as _f:
+    _f.write(_priv_bytes)
+_TEST_PUB_PATH.write_bytes(_pub_bytes)
+os.chmod(_TEST_PUB_PATH, 0o644)
+
+os.environ["SERVICE_IDENTITY_PRIVATE_KEY_PATH"] = str(_TEST_PRIV_PATH)
+os.environ["SERVICE_IDENTITY_PUBLIC_KEY_PATH"] = str(_TEST_PUB_PATH)
+os.environ["CHALLENGE_ENCRYPTION_KEY"] = base64.b64encode(os.urandom(32)).decode("ascii")
+
 from app.core.database import engine, settings  # noqa: E402
+from app.services.identity import reset_identity_cache  # noqa: E402
+
+reset_identity_cache()
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -91,4 +114,6 @@ def setup_test_database():
 
     yield
 
+    reset_identity_cache()
     engine.dispose()
+    _TEST_KEY_DIR.cleanup()

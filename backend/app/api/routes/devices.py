@@ -5,8 +5,9 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.security import verify_admin_token
-from app.models import AuthChallenge, Device
+from app.models import Device
 from app.schemas import DeviceReEnrollRequest, DeviceResponse, DeviceRoleUpdate
+from app.services.session import revoke_device_sessions_and_challenges
 
 router = APIRouter()
 
@@ -32,6 +33,8 @@ def revoke_device(
     device = (
         db.query(Device)
         .filter(Device.device_id == device_id)
+        .populate_existing()
+        .with_for_update()
         .first()
     )
 
@@ -41,7 +44,9 @@ def revoke_device(
             detail="Device not found",
         )
 
+    now = datetime.now(timezone.utc)
     device.is_revoked = True
+    revoke_device_sessions_and_challenges(db, device_id, now=now)
     db.commit()
     db.refresh(device)
 
@@ -84,6 +89,7 @@ def re_enroll_revoked_device(
     device = (
         db.query(Device)
         .filter(Device.device_id == device_id)
+        .populate_existing()
         .with_for_update()
         .first()
     )
@@ -108,15 +114,8 @@ def re_enroll_revoked_device(
     if payload.role is not None:
         device.role = payload.role
 
-    # Invalidate any unused challenges issued under the previous key.
-    (
-        db.query(AuthChallenge)
-        .filter(
-            AuthChallenge.device_id == device_id,
-            AuthChallenge.used_at.is_(None),
-        )
-        .update({"used_at": now}, synchronize_session=False)
-    )
+    # Revoke any active sessions and invalidate/scrub unused challenges from the previous key.
+    revoke_device_sessions_and_challenges(db, device_id, now=now)
 
     db.commit()
     db.refresh(device)

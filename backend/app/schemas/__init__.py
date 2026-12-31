@@ -14,7 +14,7 @@ from app.schemas.enrollment import (
     EnrollmentRejectRequest,
     EnrollmentResponse,
 )
-from app.schemas.auth_challenge import ChallengeResponse
+from app.schemas.auth_challenge import ChallengeResponse, ServiceIdentityResponse
 from app.schemas.authentication import AuthenticationRequest, AuthenticationResponse
 from app.schemas.authorization import AuthorizationRequest, AuthorizationResponse
 
@@ -34,6 +34,7 @@ __all__ = [
     "EnrollmentRejectRequest",
     "EnrollmentResponse",
     "ChallengeResponse",
+    "ServiceIdentityResponse",
     "AuthenticationRequest",
     "AuthenticationResponse"
 ]

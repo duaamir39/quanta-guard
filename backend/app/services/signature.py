@@ -1,5 +1,8 @@
+import logging
+
 import oqs
 
+logger = logging.getLogger(__name__)
 
 ALGORITHM = "ML-DSA-65"
 
@@ -26,4 +29,5 @@ def verify_signature(
         with oqs.Signature(ALGORITHM) as verifier:
             return verifier.verify(message, signature, public_key)
     except Exception:
+        logger.exception("ML-DSA-65 signature verification error")
         return False

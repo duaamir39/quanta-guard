@@ -11,6 +11,7 @@ from app.models import (
     EnrollmentRequest,
     EnrollmentCode,
     AuthChallenge,
+    AuthSession,
     AccessPolicy,
 )
 

@@ -1,12 +1,24 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from sqlalchemy import text
 from app.core.database import engine
 from app.api.routes import enrollment, devices, auth_logs, authentication, authorization, policies
+from app.services.identity import get_service_identity
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Fail closed on startup if identity keys or challenge encryption key are missing/invalid.
+    get_service_identity()
+    yield
+
 
 app = FastAPI(
     title="Quanta Guard API",
     description="Post-Quantum SDN Device Admission Framework",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 

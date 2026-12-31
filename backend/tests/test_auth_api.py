@@ -1,13 +1,20 @@
 import base64
 from datetime import datetime, timedelta, timezone
+import hashlib
 import uuid
 
 from fastapi.testclient import TestClient
 
-from app.main import app
 from app.core.database import SessionLocal
-from app.models import AuthChallenge, AuthLog, Device
-from app.services.signature import generate_keypair, sign_message
+from app.main import app
+from app.models import AuthChallenge, AuthLog, AuthSession, Device
+from app.services.signature import generate_keypair
+from tests.protocol_helpers import (
+    build_verify_payload,
+    decrypt_verify_session,
+    random_ipv4,
+    random_mac,
+)
 
 
 def create_approved_device():
@@ -30,6 +37,9 @@ def create_approved_device():
 
 def cleanup_device(device_id: str):
     with SessionLocal() as db:
+        db.query(AuthSession).filter(
+            AuthSession.device_id == device_id
+        ).delete(synchronize_session=False)
         db.query(AuthLog).filter(
             AuthLog.device_id == device_id
         ).delete(synchronize_session=False)
@@ -44,14 +54,20 @@ def cleanup_device(device_id: str):
 
 def test_unknown_device_attempt_is_logged():
     device_id = f"unknown-{uuid.uuid4().hex}"
+    _, secret_key = generate_keypair()
 
     with TestClient(app) as client:
         response = client.post(
             "/api/v1/auth/verify",
             json={
                 "device_id": device_id,
-                "nonce": "invalid-nonce",
-                "signature": "invalid-signature",
+                "challenge_id": str(uuid.uuid4()),
+                "mac_address": random_mac(),
+                "ip_address": random_ipv4(),
+                "kem_ciphertext": base64.b64encode(b"\x01" * 1088).decode("ascii"),
+                "device_signature": base64.b64encode(b"\x02" * 3309).decode("ascii"),
+                "confirmation_nonce": base64.b64encode(b"\x03" * 12).decode("ascii"),
+                "confirmation_ciphertext": base64.b64encode(b"\x04" * 64).decode("ascii"),
             },
         )
 
@@ -60,9 +76,7 @@ def test_unknown_device_attempt_is_logged():
     with SessionLocal() as db:
         log = (
             db.query(AuthLog)
-            .filter(
-                AuthLog.reason == f"Unknown device: {device_id}"
-            )
+            .filter(AuthLog.reason == f"Unknown device: {device_id}")
             .first()
         )
 
@@ -76,29 +90,31 @@ def test_unknown_device_attempt_is_logged():
 
 def test_challenge_verify_success():
     device_id, secret_key = create_approved_device()
+    mac = random_mac()
+    ip = random_ipv4()
 
     try:
         with TestClient(app) as client:
             challenge_resp = client.post(f"/api/v1/auth/challenge/{device_id}")
             assert challenge_resp.status_code == 200
-            nonce = challenge_resp.json()["nonce"]
+            challenge_json = challenge_resp.json()
+            challenge_id = challenge_json["challenge_id"]
 
-            signature = base64.b64encode(
-                sign_message(nonce.encode("utf-8"), secret_key)
-            ).decode("ascii")
-
-            verify_resp = client.post(
-                "/api/v1/auth/verify",
-                json={
-                    "device_id": device_id,
-                    "nonce": nonce,
-                    "signature": signature,
-                },
+            payload, _, k_session = build_verify_payload(
+                challenge_json,
+                secret_key,
+                mac,
+                ip,
             )
+
+            verify_resp = client.post("/api/v1/auth/verify", json=payload)
 
         assert verify_resp.status_code == 200
         body = verify_resp.json()
         assert body["authenticated"] is True
+        assert "session_token" not in body
+        session_token = decrypt_verify_session(body, k_session, device_id, challenge_id)
+        expected_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
 
         with SessionLocal() as db:
             log = (
@@ -111,6 +127,18 @@ def test_challenge_verify_success():
             )
             assert log is not None
             assert log.event_type == "authentication"
+
+            session = db.query(AuthSession).filter_by(device_id=device_id).first()
+            assert session is not None
+            assert session.token_hash == expected_hash
+            assert session.mac_address == mac
+            assert session.ip_address == ip
+            assert session.challenge_id == challenge_id
+
+            challenge = db.query(AuthChallenge).filter_by(challenge_id=challenge_id).first()
+            assert challenge is not None
+            assert challenge.used_at is not None
+            assert challenge.kem_secret_key_enc is None
     finally:
         cleanup_device(device_id)
 
@@ -122,23 +150,21 @@ def test_challenge_replay_rejected():
         with TestClient(app) as client:
             challenge_resp = client.post(f"/api/v1/auth/challenge/{device_id}")
             assert challenge_resp.status_code == 200
-            nonce = challenge_resp.json()["nonce"]
-
-            signature = base64.b64encode(
-                sign_message(nonce.encode("utf-8"), secret_key)
-            ).decode("ascii")
-
-            payload = {
-                "device_id": device_id,
-                "nonce": nonce,
-                "signature": signature,
-            }
+            payload, _, _ = build_verify_payload(
+                challenge_resp.json(),
+                secret_key,
+                random_mac(),
+                random_ipv4(),
+            )
 
             first_resp = client.post("/api/v1/auth/verify", json=payload)
             assert first_resp.status_code == 200
 
             replay_resp = client.post("/api/v1/auth/verify", json=payload)
             assert replay_resp.status_code == 401
+
+        with SessionLocal() as db:
+            assert db.query(AuthSession).filter_by(device_id=device_id).count() == 1
     finally:
         cleanup_device(device_id)
 
@@ -150,14 +176,22 @@ def test_expired_challenge_rejected():
         with TestClient(app) as client:
             challenge_resp = client.post(f"/api/v1/auth/challenge/{device_id}")
             assert challenge_resp.status_code == 200
-            nonce = challenge_resp.json()["nonce"]
+            challenge_json = challenge_resp.json()
+            challenge_id = challenge_json["challenge_id"]
+
+            payload, _, _ = build_verify_payload(
+                challenge_json,
+                secret_key,
+                random_mac(),
+                random_ipv4(),
+            )
 
             with SessionLocal() as db:
                 challenge = (
                     db.query(AuthChallenge)
                     .filter(
                         AuthChallenge.device_id == device_id,
-                        AuthChallenge.nonce == nonce,
+                        AuthChallenge.challenge_id == challenge_id,
                     )
                     .first()
                 )
@@ -165,19 +199,17 @@ def test_expired_challenge_rejected():
                 challenge.expires_at = datetime.now(timezone.utc) - timedelta(seconds=10)
                 db.commit()
 
-            signature = base64.b64encode(
-                sign_message(nonce.encode("utf-8"), secret_key)
-            ).decode("ascii")
-
-            verify_resp = client.post(
-                "/api/v1/auth/verify",
-                json={
-                    "device_id": device_id,
-                    "nonce": nonce,
-                    "signature": signature,
-                },
-            )
+            verify_resp = client.post("/api/v1/auth/verify", json=payload)
             assert verify_resp.status_code == 401
+
+        with SessionLocal() as db:
+            challenge = (
+                db.query(AuthChallenge)
+                .filter_by(challenge_id=challenge_id)
+                .first()
+            )
+            assert challenge is not None
+            assert challenge.kem_secret_key_enc is None
     finally:
         cleanup_device(device_id)
 
@@ -189,7 +221,12 @@ def test_revoked_device_challenge_and_verify_rejected():
         with TestClient(app) as client:
             challenge_resp = client.post(f"/api/v1/auth/challenge/{device_id}")
             assert challenge_resp.status_code == 200
-            nonce = challenge_resp.json()["nonce"]
+            payload, _, _ = build_verify_payload(
+                challenge_resp.json(),
+                secret_key,
+                random_mac(),
+                random_ipv4(),
+            )
 
             with SessionLocal() as db:
                 device = (
@@ -204,18 +241,7 @@ def test_revoked_device_challenge_and_verify_rejected():
             new_challenge_resp = client.post(f"/api/v1/auth/challenge/{device_id}")
             assert new_challenge_resp.status_code == 403
 
-            signature = base64.b64encode(
-                sign_message(nonce.encode("utf-8"), secret_key)
-            ).decode("ascii")
-
-            verify_resp = client.post(
-                "/api/v1/auth/verify",
-                json={
-                    "device_id": device_id,
-                    "nonce": nonce,
-                    "signature": signature,
-                },
-            )
+            verify_resp = client.post("/api/v1/auth/verify", json=payload)
             assert verify_resp.status_code == 403
     finally:
         cleanup_device(device_id)
@@ -229,20 +255,14 @@ def test_invalid_signature_returns_401():
         with TestClient(app) as client:
             challenge_resp = client.post(f"/api/v1/auth/challenge/{device_id}")
             assert challenge_resp.status_code == 200
-            nonce = challenge_resp.json()["nonce"]
-
-            wrong_signature = base64.b64encode(
-                sign_message(nonce.encode("utf-8"), other_secret_key)
-            ).decode("ascii")
-
-            verify_resp = client.post(
-                "/api/v1/auth/verify",
-                json={
-                    "device_id": device_id,
-                    "nonce": nonce,
-                    "signature": wrong_signature,
-                },
+            payload, _, _ = build_verify_payload(
+                challenge_resp.json(),
+                other_secret_key,
+                random_mac(),
+                random_ipv4(),
             )
+
+            verify_resp = client.post("/api/v1/auth/verify", json=payload)
             assert verify_resp.status_code == 401
     finally:
         cleanup_device(device_id)
